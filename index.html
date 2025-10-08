@@ -1,0 +1,349 @@
+<!DOCTYPE html>
+<html lang="bn">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>RDS Earning — User (Telegram Mini App)</title>
+<style>
+  body{font-family:Arial,system-ui;background:#f6f8fb;color:#111;margin:0;padding:12px}
+  .wrap{max-width:720px;margin:0 auto}
+  .card{background:#fff;padding:14px;border-radius:10px;box-shadow:0 6px 18px rgba(12,17,23,0.06);margin-bottom:12px}
+  .task{border:1px solid #eee;padding:10px;border-radius:8px;margin-bottom:8px;display:flex;justify-content:space-between;align-items:center}
+  button{padding:8px 12px;border-radius:8px;border:none;background:#0ea5a4;color:#fff;cursor:pointer}
+  .btn-secondary{background:#64748b}
+  .small{font-size:13px;color:#666}
+  input[type="file"]{display:block;margin-top:6px}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div id="statusCard" class="card small">Initializing…</div>
+
+  <div id="profileCard" class="card" style="display:none">
+    <div id="profileInfo"></div>
+    <div class="small">Balance: <strong id="balance">0.00</strong> TK</div>
+  </div>
+
+  <div id="tasksCard" class="card" style="display:none">
+    <h3>Available Tasks</h3>
+    <div id="tasksList" class="small"></div>
+  </div>
+
+  <div id="historyCard" class="card" style="display:none">
+    <h3>Your Task History</h3>
+    <div id="historyList" class="small"></div>
+  </div>
+
+  <div id="withdrawCard" class="card" style="display:none">
+    <h3>Withdraw</h3>
+    <div class="small">Minimum: <span id="minWithdrawUI">165</span> TK — Fee: <span id="feeUI">10%</span></div>
+    <input id="withdrawAmount" type="number" placeholder="Enter amount (TK)" style="width:100%;padding:10px;border-radius:8px;border:1px solid #ddd;margin-top:8px">
+    <button id="withdrawBtn" style="margin-top:8px">Request Withdraw</button>
+    <div id="withdrawMsg" class="small"></div>
+  </div>
+
+  <div id="refCard" class="card" style="display:none">
+    <h3>Referral</h3>
+    <div class="small">Share this link — when someone starts with it, the referrer gets 10 TK</div>
+    <input id="refLink" readonly style="width:100%;padding:10px;border-radius:8px;border:1px solid #ddd;margin-top:8px">
+    <button id="copyRef" style="margin-top:8px" class="btn-secondary">Copy Referral Link</button>
+  </div>
+</div>
+
+<!-- Firebase libs -->
+<script src="https://www.gstatic.com/firebasejs/9.22.2/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/9.22.2/firebase-firestore-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/9.22.2/firebase-storage-compat.js"></script>
+
+<script>
+// ====== Firebase config (you provided) ======
+const firebaseConfig = {
+  apiKey: "AIzaSyA0uzJ70wpUuFrpXrTLyBm6wOOdDFKg3DE",
+  authDomain: "rds-earning-bot.firebaseapp.com",
+  databaseURL: "https://rds-earning-bot-default-rtdb.firebaseio.com",
+  projectId: "rds-earning-bot",
+  storageBucket: "rds-earning-bot.firebasestorage.app",
+  messagingSenderId: "786790256335",
+  appId: "1:786790256335:web:23da9bc1b093968fbd71ba",
+  measurementId: "G-51FMQFH3N9"
+};
+firebase.initializeApp(firebaseConfig);
+const db = firebase.firestore();
+const storage = firebase.storage();
+
+// ====== Defaults & constants ======
+const DEFAULT_MIN_WITHDRAW = 165;
+const DEFAULT_WITHDRAW_FEE_PCT = 10;
+const REFERRAL_BONUS = 10; // per referral
+const TASK_DEFAULT_REWARD = 1.5;
+
+// seed tasks if absent
+const TASK_LINKS = [
+  'https://otieu.com/4/10007498',
+  'https://otieu.com/4/10011378'
+];
+
+const DEFAULT_TASKS = Array.from({length:10}, (_, i) => ({
+  id:`task_${i+1}`,
+  title:`Task ${i+1}`,
+  reward: TASK_DEFAULT_REWARD,
+  link: TASK_LINKS[i % TASK_LINKS.length] // Assign links in a round-robin fashion
+}));
+
+// ====== Helper: get Telegram user (unsafe client-side) ======
+function getTelegramUserUnsafe(){
+  try{
+    if(window.Telegram && Telegram.WebApp && Telegram.WebApp.initDataUnsafe && Telegram.WebApp.initDataUnsafe.user){
+      return Telegram.WebApp.initDataUnsafe.user;
+    }
+    const params = new URLSearchParams(location.search);
+    const tg = params.get('start') || params.get('user') || params.get('tg_id');
+    if(tg) return {id: tg.toString(), first_name: 'TGUser', username: null};
+  }catch(e){}
+  return null;
+}
+
+// ====== App state ======
+let TG_USER = null;
+let userDocRef = null;
+
+// ====== Init ======
+(async function init(){
+  document.getElementById('statusCard').innerText = 'Detecting Telegram info…';
+  TG_USER = getTelegramUserUnsafe();
+  if(!TG_USER){
+    document.getElementById('statusCard').innerText = 'Not opened from Telegram Mini App.';
+    const ask = prompt('Enter Telegram ID for demo (or cancel):');
+    if(!ask) return document.getElementById('statusCard').innerText = 'Stopped — no TG user.';
+    TG_USER = {id: ask.toString(), first_name:'Guest', username:null};
+  }
+  document.getElementById('statusCard').innerText = `Hello ${TG_USER.first_name} — initializing...`;
+  await ensureUserRecordAndReferral();
+  await ensureTasksCollection();
+  await renderProfile();
+  await renderTasks();
+  await loadHistory();
+  await loadSettingsUI();
+  setupReferralUI();
+  // show UI
+  document.getElementById('profileCard').style.display='block';
+  document.getElementById('tasksCard').style.display='block';
+  document.getElementById('historyCard').style.display='block';
+  document.getElementById('withdrawCard').style.display='block';
+  document.getElementById('refCard').style.display='block';
+  document.getElementById('statusCard').style.display='none';
+})();
+
+// ====== Ensure user record & process referral ======
+async function ensureUserRecordAndReferral(){
+  const uid = `tg_${TG_USER.id}`;
+  userDocRef = db.collection('users').doc(uid);
+  const snap = await userDocRef.get();
+  const params = new URLSearchParams(location.search);
+  const refParam = params.get('start') || params.get('ref') || params.get('r');
+  let referredBy = null;
+  if(refParam){
+    if(refParam.startsWith('ref_')) referredBy = refParam.replace('ref_','');
+    else referredBy = refParam;
+  }
+  if(!snap.exists){
+    await userDocRef.set({
+      tg_id: String(TG_USER.id),
+      name: TG_USER.first_name || '',
+      username: TG_USER.username || '',
+      balance: 0,
+      referralCode: `ref_${TG_USER.id}`,
+      referredBy: referredBy || null,
+      createdAt: firebase.firestore.FieldValue.serverTimestamp()
+    });
+    if(referredBy){
+      const refDoc = db.collection('users').doc(`tg_${referredBy}`);
+      const rsnap = await refDoc.get();
+      if(rsnap.exists){
+        const cur = rsnap.data().balance || 0;
+        await refDoc.update({ balance: cur + REFERRAL_BONUS });
+        await db.collection('referrals').add({
+          referrer: `tg_${referredBy}`,
+          referred: `tg_${TG_USER.id}`,
+          bonus: REFERRAL_BONUS,
+          at: firebase.firestore.FieldValue.serverTimestamp()
+        });
+      }
+    }
+  } else {
+    await userDocRef.update({ name: TG_USER.first_name || '', username: TG_USER.username || '' }).catch(()=>{});
+  }
+}
+
+// ====== Ensure tasks collection seeded ======
+async function ensureTasksCollection(){
+  const snap = await db.collection('tasks').limit(1).get();
+  if(snap.empty){
+    const batch = db.batch();
+    DEFAULT_TASKS.forEach(t=>{
+      const r = db.collection('tasks').doc(t.id);
+      batch.set(r,t);
+    });
+    await batch.commit();
+  }
+}
+
+// ====== Render profile & tasks & settings ======
+async function renderProfile(){
+  const doc = await userDocRef.get();
+  const data = doc.data() || {};
+  document.getElementById('profileInfo').innerHTML = `<strong>${data.name||''}${data.username? ' (@'+data.username+')':''}</strong>
+    <div class="small">Referral code: ${data.referralCode||'-'}</div>`;
+  document.getElementById('balance').innerText = (data.balance||0).toFixed(2);
+}
+
+async function renderTasks(){
+  const wrap = document.getElementById('tasksList');
+  wrap.innerHTML = 'Loading tasks...';
+  const snap = await db.collection('tasks').orderBy('id').get();
+  wrap.innerHTML = '';
+  snap.forEach(doc=>{
+    const t = doc.data();
+    const div = document.createElement('div');
+    div.className = 'task';
+    const left = document.createElement('div');
+    left.innerHTML = `<strong>${t.title}</strong><div class="small">Reward: ${t.reward} TK</div>`;
+    const right = document.createElement('div');
+    right.innerHTML = `<button onclick="startTask('${t.id}')">Open & Submit</button>`;
+    div.appendChild(left); div.appendChild(right);
+    wrap.appendChild(div);
+  });
+}
+
+// ====== Start task (duplicate prevention) ======
+async function startTask(taskId){
+  // check pending/approved for this user+task
+  const q = await db.collection('task_submissions')
+    .where('tg_id','==',String(TG_USER.id))
+    .where('task_id','==',taskId)
+    .where('status','in',['Pending','Approved'])
+    .get();
+  if(!q.empty){
+    alert('এই টাস্কটি আপনি আগেই জমা দিয়েছেন অথবা অনুমোদিত হয়েছে।');
+    return;
+  }
+
+  const tdoc = await db.collection('tasks').doc(taskId).get();
+  if(!tdoc.exists) return alert('Task not found');
+  const task = tdoc.data();
+
+  // open ad link
+  const url = task.link + `?user=${TG_USER.id}`;
+  window.open(url,'_blank');
+
+  // create submission pending
+  const subRef = await db.collection('task_submissions').add({
+    tg_id: String(TG_USER.id),
+    task_id: task.id,
+    task_title: task.title,
+    reward: task.reward,
+    screenshot_url: null,
+    status: 'Pending',
+    createdAt: firebase.firestore.FieldValue.serverTimestamp()
+  });
+
+  // optionally upload screenshot now
+  const wants = confirm('টাস্ক খুলে দিলাম — কাজ শেষ হলে OK চাপলে স্ক্রিনশট আপলোডের অপশন দেখানো হবে।');
+  if(wants){
+    const file = await pickFileDialog();
+    if(file){
+      try{
+        const storageRef = storage.ref().child(`screenshots/${subRef.id}_${file.name}`);
+        const snap = await storageRef.put(file);
+        const url = await snap.ref.getDownloadURL();
+        await db.collection('task_submissions').doc(subRef.id).update({ screenshot_url: url });
+        alert('স্ক্রিনশট আপলোড হয়েছে। অ্যাডমিন যাচাই করবেন।');
+      }catch(err){
+        console.error(err);
+        alert('Upload error: '+err.message);
+      }
+    }
+  }
+
+  loadHistory();
+}
+
+// file picker
+function pickFileDialog(){
+  return new Promise(resolve=>{
+    const inp = document.createElement('input');
+    inp.type = 'file';
+    inp.accept = 'image/*';
+    inp.onchange = ()=> resolve(inp.files[0] || null);
+    inp.click();
+  });
+}
+
+// ====== Load history ======
+async function loadHistory(){
+  const wrap = document.getElementById('historyList');
+  wrap.innerHTML = 'Loading history...';
+  const snap = await db.collection('task_submissions')
+    .where('tg_id','==',String(TG_USER.id))
+    .orderBy('createdAt','desc').limit(100).get();
+  wrap.innerHTML = '';
+  snap.forEach(doc=>{
+    const d = doc.data();
+    const row = document.createElement('div');
+    row.className = 'small';
+    const time = d.createdAt ? new Date(d.createdAt.toDate()).toLocaleString() : '';
+    row.innerHTML = `<strong>${d.task_title}</strong> — ${d.reward} TK — ${d.status} <div class="small">${time}</div>`;
+    if(d.screenshot_url) row.innerHTML += `<div><a href="${d.screenshot_url}" target="_blank">View screenshot</a></div>`;
+    wrap.appendChild(row);
+  });
+  renderProfile();
+}
+
+// ====== Withdraw request ======
+document.getElementById('withdrawBtn').addEventListener('click', async ()=>{
+  const amt = parseFloat(document.getElementById('withdrawAmount').value);
+  if(!amt || amt <= 0) return alert('Enter valid amount');
+  const sdoc = await db.collection('settings').doc('app_settings').get().catch(()=>null);
+  const s = sdoc && sdoc.exists ? sdoc.data() : {};
+  const minW = s.min_withdraw || DEFAULT_MIN_WITHDRAW;
+  const feePct = s.withdraw_fee || DEFAULT_WITHDRAW_FEE_PCT;
+  const userSnap = await userDocRef.get();
+  const bal = (userSnap.data() && userSnap.data().balance) ? userSnap.data().balance : 0;
+  if(amt > bal) return alert('Insufficient balance');
+  if(amt < minW) return alert('Minimum withdraw is ' + minW);
+  const fee = Math.round(amt * (feePct/100) * 100)/100;
+  await db.collection('withdrawals').add({
+    tg_id: String(TG_USER.id),
+    amount: amt,
+    fee: fee,
+    status: 'Pending',
+    createdAt: firebase.firestore.FieldValue.serverTimestamp()
+  });
+  // deduct immediately (policy). If you prefer deduct on approve, change here.
+  await userDocRef.update({ balance: bal - amt });
+  alert('Withdraw request submitted (pending admin approval)');
+  renderProfile();
+});
+
+// ====== Settings UI & Referral UI ======
+async function loadSettingsUI(){
+  const sdoc = await db.collection('settings').doc('app_settings').get().catch(()=>null);
+  const s = sdoc && sdoc.exists ? sdoc.data() : null;
+  const minW = s ? (s.min_withdraw || DEFAULT_MIN_WITHDRAW) : DEFAULT_MIN_WITHDRAW;
+  const fee = s ? (s.withdraw_fee || DEFAULT_WITHDRAW_FEE_PCT) : DEFAULT_WITHDRAW_FEE_PCT;
+  document.getElementById('minWithdrawUI').innerText = minW;
+  document.getElementById('feeUI').innerText = fee + '%';
+}
+
+function setupReferralUI(){
+  const linkInput = document.getElementById('refLink');
+  // use start param format: start=ref_<tgid>
+  linkInput.value = `${location.origin}${location.pathname}?start=ref_${TG_USER.id}`;
+  document.getElementById('copyRef').addEventListener('click', async ()=>{
+    try{ await navigator.clipboard.writeText(linkInput.value); alert('Referral link copied'); }
+    catch(e){ alert('Copy failed: '+e.message); }
+  });
+}
+</script>
+</body>
+</html>
